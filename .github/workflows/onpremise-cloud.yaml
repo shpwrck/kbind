@@ -1,0 +1,64 @@
+# This fork only holds what onpremise-cloud needs from kbind and kbind doesn't
+# have yet. main is kbind's own, untouched. Our changes are the commits on
+# onpremise-cloud/VERSION after kbind's tag VERSION: one for each change, with
+# its test. `git log v2.0.0..onpremise-cloud/v2.0.0` lists them.
+#
+# The fork has none of kbind's tags. This brings them:
+#   git fetch https://github.com/kbind-dev/kbind 'refs/tags/v*:refs/tags/v*'
+#
+# A new kbind version, for example v2.1.0:
+#   git switch -c onpremise-cloud/v2.1.0 onpremise-cloud/v2.0.0
+#   git rebase --onto v2.1.0 v2.0.0
+# git leaves out what kbind took over, and the tests tell whether the rest still
+# works. The old branch stays, because it's the source of the images in use.
+#
+# Each push tests, then builds ghcr.io/shpwrck/konnector. An image's tag says
+# where it comes from: v2.0.0-8-g1a2b3c4 is v2.0.0 with 8 commits, at 1a2b3c4.
+name: onpremise-cloud
+
+on:
+  push:
+    branches: ['onpremise-cloud/**']
+  pull_request:
+    branches: ['onpremise-cloud/**']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+    - run: make build vet test
+    - run: make test-e2e
+
+  image:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0 # git describe counts the commits
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+    - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    - name: Build and push the konnector
+      run: |
+        git fetch -q https://github.com/kbind-dev/kbind 'refs/tags/v2*:refs/tags/v2*'
+        image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/konnector:$(git describe --tags --long --match 'v*')"
+        docker buildx build --platform linux/amd64 --target konnector --provenance=false \
+          --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+          --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+          --metadata-file /tmp/image.json --tag "$image" --push .
+        echo "\`$image@$(jq -r '."containerimage.digest"' /tmp/image.json)\`" >> "$GITHUB_STEP_SUMMARY"
