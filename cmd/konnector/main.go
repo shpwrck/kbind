@@ -24,6 +24,7 @@ import (
 	"errors"
 	"flag"
 	"os"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -56,6 +57,7 @@ type options struct {
 	probeAddr        string
 	leaderElect      bool
 	leaderElectionID string
+	bindingResync    time.Duration
 }
 
 func main() {
@@ -66,6 +68,8 @@ func main() {
 		"enable leader election, ensuring only one active konnector replica (required for HA / multiple replicas)")
 	flag.StringVar(&o.leaderElectionID, "leader-election-id", "konnector.kbind.io",
 		"name of the Lease used for leader election")
+	flag.DurationVar(&o.bindingResync, "binding-resync", 30*time.Second,
+		"how often a Binding looks for new or changed related Secrets and ConfigMaps")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -126,10 +130,10 @@ func run(o options) error {
 	if err := (&connection.Reconciler{}).SetupWithManager(localMgr); err != nil {
 		return err
 	}
-	if err := (&binding.ClusterReconciler{}).SetupWithManager(localMgr); err != nil {
+	if err := (&binding.ClusterReconciler{Resync: o.bindingResync}).SetupWithManager(localMgr); err != nil {
 		return err
 	}
-	if err := (&binding.NamespacedReconciler{}).SetupWithManager(localMgr); err != nil {
+	if err := (&binding.NamespacedReconciler{Resync: o.bindingResync}).SetupWithManager(localMgr); err != nil {
 		return err
 	}
 	if err := syncengine.SetupWithManager(localMgr, connProvider); err != nil {
