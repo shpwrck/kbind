@@ -40,6 +40,11 @@ import (
 //
 //   - namespace: "" for a cluster-wide unbind; otherwise the Binding's namespace.
 //   - removeCRD: true for ClusterBinding (owns the CRD), false for Binding.
+//
+// A namespaced Binding is stricter: it deletes no live instance, and it goes
+// only when nothing of it can stay behind at the provider. While it has live
+// instances it returns an inUseError, and while the provider doesn't answer it
+// returns that error.
 func (b *base) cleanup(ctx context.Context, obj corev1alpha1.BindingAccessor, namespace string, removeCRD bool) error {
 	log := ctrl.LoggerFrom(ctx)
 	spec := obj.BindingSpecP()
@@ -52,9 +57,13 @@ func (b *base) cleanup(ctx context.Context, obj corev1alpha1.BindingAccessor, na
 	if err := b.client.Get(ctx, client.ObjectKey{Name: spec.ConnectionRef.Name}, conn); err == nil {
 		if pc, perr := b.providerClient(ctx, conn); perr == nil {
 			providerClient = pc
+		} else if namespace != "" {
+			return fmt.Errorf("building provider client: %w", perr)
 		} else {
 			log.V(2).Info("provider client unavailable during cleanup; releasing finalizers only", "err", perr.Error())
 		}
+	} else if namespace != "" && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("getting Connection %q: %w", spec.ConnectionRef.Name, err)
 	}
 	localUID := conn.Status.LocalClusterUID
 
@@ -107,8 +116,19 @@ func (b *base) countConflicts(ctx context.Context, gvr schema.GroupVersionResour
 	return n
 }
 
+// inUseError says that a namespaced Binding still has live instances.
+type inUseError struct {
+	resource string
+	live     int
+}
+
+func (e *inUseError) Error() string {
+	return fmt.Sprintf("%d %s still here. Delete them first", e.live, e.resource)
+}
+
 // drainInstances deletes provider copies and releases the syncer finalizer on
-// every consumer instance of gvr in scope.
+// every consumer instance of gvr in scope. In a namespace it does so only for
+// the instances that are being deleted, and returns an inUseError for others.
 func (b *base) drainInstances(ctx context.Context, gvr schema.GroupVersionResource, namespace string, providerClient client.Client, localUID string) error {
 	ri := b.dyn.Resource(gvr)
 	var lister dynamicLister = ri
@@ -123,15 +143,20 @@ func (b *base) drainInstances(ctx context.Context, gvr schema.GroupVersionResour
 		return fmt.Errorf("listing instances of %s: %w", gvr.Resource, err)
 	}
 
+	live := 0
 	for i := range list.Items {
 		inst := &list.Items[i]
+		if namespace != "" && inst.GetDeletionTimestamp() == nil {
+			live++ // also one that the syncer hasn't carried yet
+			continue
+		}
 		if !controllerutil.ContainsFinalizer(inst, corev1alpha1.FinalizerSyncer) {
 			continue
 		}
 		// Delete the provider copy if it is ours (best effort), unless the
 		// instance opted out with deletion-policy: Orphan.
 		if providerClient != nil && inst.GetAnnotations()[corev1alpha1.AnnotationDeletionPolicy] != corev1alpha1.DeletionPolicyOrphan {
-			if err := deleteProviderCopy(ctx, providerClient, gvr, inst, localUID); err != nil {
+			if err := deleteProviderCopy(ctx, providerClient, gvr, inst, localUID, namespace != ""); err != nil {
 				return err
 			}
 		}
@@ -147,15 +172,21 @@ func (b *base) drainInstances(ctx context.Context, gvr schema.GroupVersionResour
 			return fmt.Errorf("releasing finalizer on %s/%s: %w", inst.GetNamespace(), inst.GetName(), updErr)
 		}
 	}
+	if live > 0 {
+		return &inUseError{resource: gvr.Resource, live: live}
+	}
 	return nil
 }
 
-func deleteProviderCopy(ctx context.Context, providerClient client.Client, gvr schema.GroupVersionResource, inst *unstructured.Unstructured, localUID string) error {
+func deleteProviderCopy(ctx context.Context, providerClient client.Client, gvr schema.GroupVersionResource, inst *unstructured.Unstructured, localUID string, strict bool) error {
 	existing := &unstructured.Unstructured{}
 	existing.SetGroupVersionKind(gvkFromGVR(gvr, inst))
 	err := providerClient.Get(ctx, client.ObjectKey{Namespace: inst.GetNamespace(), Name: inst.GetName()}, existing)
 	if apierrors.IsNotFound(err) {
 		return nil
+	}
+	if err != nil && strict {
+		return fmt.Errorf("reading provider copy of %s/%s: %w", inst.GetNamespace(), inst.GetName(), err)
 	}
 	if err != nil {
 		// Best effort: if we can't read the provider object during teardown we

@@ -73,19 +73,27 @@ func ResolveConnection(ctx context.Context, c client.Client, crdName, namespace 
 		if err := c.List(ctx, &bs, client.InNamespace(namespace)); err != nil {
 			return Resolution{}, err
 		}
+		var leaving *Resolution
 		for i := range bs.Items {
 			b := &bs.Items[i]
-			if b.DeletionTimestamp != nil {
-				continue
-			}
 			if listsAPI(b.Spec.APIs, crdName) {
-				return Resolution{
+				res := Resolution{
 					Found:          true,
 					Ready:          apimeta.IsStatusConditionTrue(b.Status.Conditions, corev1alpha1.ConditionReady),
 					ConnectionName: b.Spec.ConnectionRef.Name,
 					ConflictPolicy: b.Spec.ConflictPolicy,
-				}, nil
+				}
+				// A Binding that is being deleted stays until its last live
+				// instance is gone, and serves them until then.
+				if b.DeletionTimestamp != nil {
+					leaving = &res
+					continue
+				}
+				return res, nil
 			}
+		}
+		if leaving != nil {
+			return *leaving, nil
 		}
 	}
 

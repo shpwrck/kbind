@@ -21,6 +21,7 @@ package binding
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -344,7 +345,23 @@ func (r *NamespacedReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		// Namespaced unbind: clean up only instances in this namespace; the CRD
 		// is shared and stays.
 		if err := r.base.cleanup(ctx, b, b.Namespace, false); err != nil {
-			return ctrl.Result{}, err
+			var inUse *inUseError
+			if !errors.As(err, &inUse) {
+				return ctrl.Result{}, err
+			}
+			// Not a failure: it goes when the last instance is gone. Until then
+			// the instances work as before, and get their status and Secrets.
+			orig := b.DeepCopy()
+			rerr := r.base.reconcileAccessor(ctx, b, b.Namespace)
+			if rerr == nil && apimeta.IsStatusConditionTrue(b.Status.Conditions, corev1alpha1.ConditionReady) {
+				setReady(&b.Status, b, metav1.ConditionTrue, corev1alpha1.ReasonPending, "is being deleted: "+inUse.Error())
+			}
+			if !equalBindingStatus(&orig.Status, &b.Status) {
+				if err := r.base.client.Status().Update(ctx, b); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			return ctrl.Result{RequeueAfter: r.base.resyncInterval()}, rerr
 		}
 		controllerutil.RemoveFinalizer(b, corev1alpha1.FinalizerCleanup)
 		return ctrl.Result{}, client.IgnoreNotFound(r.base.client.Update(ctx, b))
