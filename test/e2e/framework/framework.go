@@ -33,6 +33,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -102,6 +103,19 @@ var setLoggerOnce sync.Once
 
 func Start(t *testing.T) *Env {
 	t.Helper()
+	return StartWith(t, Options{})
+}
+
+// Options changes how StartWith runs the engine.
+type Options struct {
+	// ConsumerRules are all the rights that the engine has on the consumer. Empty
+	// = it is an administrator there.
+	ConsumerRules []rbacv1.PolicyRule
+}
+
+// StartWith is Start with options.
+func StartWith(t *testing.T, o Options) *Env {
+	t.Helper()
 	setLoggerOnce.Do(func() { ctrl.SetLogger(zap.New(zap.UseDevMode(true))) })
 
 	scheme := apimachineryruntime.NewScheme()
@@ -151,7 +165,11 @@ func Start(t *testing.T) *Env {
 		Data:       map[string][]byte{"kubeconfig": kubeconfig},
 	}))
 
-	startEngine(t, consumerCfg, scheme)
+	engineCfg := consumerCfg
+	if len(o.ConsumerRules) > 0 {
+		engineCfg = limitedUser(t, consumerEnv, consumerClient, o.ConsumerRules)
+	}
+	startEngine(t, engineCfg, scheme)
 
 	return &Env{
 		Scheme:         scheme,
@@ -163,6 +181,21 @@ func Start(t *testing.T) *Env {
 		ConsumerDyn:    consumerDyn,
 		providerEnv:    providerEnv,
 	}
+}
+
+// limitedUser adds a consumer user that has the given rights and no others.
+func limitedUser(t *testing.T, env *envtest.Environment, c client.Client, rules []rbacv1.PolicyRule) *rest.Config {
+	t.Helper()
+	const name = "limited-konnector"
+	require.NoError(t, c.Create(context.Background(), &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: name}, Rules: rules}))
+	require.NoError(t, c.Create(context.Background(), &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: name},
+		Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: rbacv1.UserKind, Name: name}},
+	}))
+	au, err := env.AddUser(envtest.User{Name: name}, nil)
+	require.NoError(t, err, "adding limited consumer user")
+	return au.Config()
 }
 
 // startEngine wires the full engine the way main.go does: a local (consumer)

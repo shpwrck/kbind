@@ -206,8 +206,16 @@ func nameSet(sel *corev1alpha1.RelatedResourceSelector) map[string]bool {
 }
 
 // ensureNamespace creates the target namespace if absent (best-effort markers).
+// An existing namespace needs no right to create any.
 func ensureNamespace(ctx context.Context, c client.Client, name, localUID string) error {
 	ns := &unstructured.Unstructured{}
+	ns.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "Namespace"})
+	if err := c.Get(ctx, client.ObjectKey{Name: name}, ns); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+		return err
+	}
+	ns = &unstructured.Unstructured{}
 	ns.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "Namespace"})
 	ns.SetName(name)
 	ns.SetLabels(map[string]string{corev1alpha1.LabelManaged: "true"})
