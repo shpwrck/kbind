@@ -59,7 +59,7 @@ func (b *base) cleanup(ctx context.Context, obj corev1alpha1.BindingAccessor, na
 	localUID := conn.Status.LocalClusterUID
 
 	for _, api := range spec.APIs {
-		if b.otherBindingCovers(ctx, api.Name, obj) {
+		if b.otherBindingCovers(ctx, api.Name, obj, namespace) {
 			continue
 		}
 		gvr, ok, err := b.gvrFor(ctx, api.Name)
@@ -177,8 +177,10 @@ func gvkFromGVR(gvr schema.GroupVersionResource, inst *unstructured.Unstructured
 	return schema.GroupVersionKind{Group: gvr.Group, Version: gvr.Version}
 }
 
-// otherBindingCovers reports whether a binding other than self lists crdName.
-func (b *base) otherBindingCovers(ctx context.Context, crdName string, self corev1alpha1.BindingAccessor) bool {
+// otherBindingCovers reports whether a binding other than self lists crdName
+// for the same instances: a Binding in another namespace covers none of those
+// in this one. namespace is "" for a ClusterBinding, which any binding overlaps.
+func (b *base) otherBindingCovers(ctx context.Context, crdName string, self corev1alpha1.BindingAccessor, namespace string) bool {
 	var cbs corev1alpha1.ClusterBindingList
 	if err := b.client.List(ctx, &cbs); err == nil {
 		for i := range cbs.Items {
@@ -191,7 +193,7 @@ func (b *base) otherBindingCovers(ctx context.Context, crdName string, self core
 		}
 	}
 	var bs corev1alpha1.BindingList
-	if err := b.client.List(ctx, &bs); err == nil {
+	if err := b.client.List(ctx, &bs, client.InNamespace(namespace)); err == nil {
 		for i := range bs.Items {
 			if bs.Items[i].DeletionTimestamp != nil || bs.Items[i].UID == self.GetUID() {
 				continue
