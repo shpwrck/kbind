@@ -305,6 +305,11 @@ func WidgetGVK() schema.GroupVersionKind {
 	return schema.GroupVersionKind{Group: "example.org", Version: "v1", Kind: "Widget"}
 }
 
+// WidgetGVR returns the demo Widget GVR.
+func WidgetGVR() schema.GroupVersionResource {
+	return schema.GroupVersionResource{Group: "example.org", Version: "v1", Resource: "widgets"}
+}
+
 // ExportedWidgetCRD returns the demo Widget CRD without installing it.
 func ExportedWidgetCRD() *apiextensionsv1.CustomResourceDefinition {
 	return exportedCRD("example.org", "widgets", "widget", "Widget")

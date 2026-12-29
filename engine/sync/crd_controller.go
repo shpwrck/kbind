@@ -167,8 +167,10 @@ func (r *CRDController) Reconcile(ctx context.Context, req reconcile.Request) (r
 func (r *CRDController) reconcile(ctx context.Context, name string, crd *apiextensionsv1.CustomResourceDefinition) (reconcile.Result, error) {
 	log := ctrl.LoggerFrom(ctx).WithValues("crd", name)
 
-	// The CRD is gone (unbind removed it) — stop the syncer.
-	if crd == nil || crd.DeletionTimestamp != nil {
+	// The CRD is gone (unbind removed it) — stop the syncer. While it is only being
+	// deleted, Kubernetes waits for its objects, and only the syncer can take their
+	// copies away at the provider and its own finalizer off them.
+	if crd == nil {
 		r.stopSyncer(name, log)
 		return reconcile.Result{}, nil
 	}
