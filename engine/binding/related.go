@@ -20,11 +20,14 @@ import (
 	"context"
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/selection"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	corev1alpha1 "github.com/kbind-dev/kbind/sdk/v2/apis/core/v1alpha1"
@@ -32,6 +35,12 @@ import (
 
 // relatedFieldOwner is the SSA field manager for related-resource writes.
 const relatedFieldOwner = "kbind-konnector-related"
+
+// Labels on Secrets written blind, so that they can be deleted by selector.
+const (
+	labelRelatedBinding = "core.kbind.io/related-binding"
+	labelRelatedName    = "core.kbind.io/related-name"
+)
 
 // relatedGVK maps a related-resource kind to its GVK. Only secrets/configmaps.
 func relatedGVK(resource string) (schema.GroupVersionKind, bool) {
@@ -90,9 +99,21 @@ func (b *base) reconcileRelated(ctx context.Context, obj corev1alpha1.BindingAcc
 			}
 			key := client.ObjectKey{Namespace: src.GetNamespace(), Name: src.GetName()}
 			matched[key] = true
+			if b.blind(rr) {
+				if err := applyBlind(ctx, target, gvk, src, localUID, bindingUID); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := applyRelated(ctx, target, gvk, src, localUID, bindingUID); err != nil {
 				return err
 			}
+		}
+		if b.blind(rr) {
+			if err := gcBlind(ctx, target, namespace, bindingUID, matched); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := b.gcRelated(ctx, target, gvk, namespace, bindingUID, matched); err != nil {
 			return err
@@ -123,6 +144,14 @@ func applyRelated(ctx context.Context, target client.Client, gvk schema.GroupVer
 		return fmt.Errorf("getting related target: %w", err)
 	}
 
+	if err := target.Patch(ctx, relatedCopy(gvk, src, localUID, bindingUID), client.Apply, client.FieldOwner(relatedFieldOwner), client.ForceOwnership); err != nil {
+		return fmt.Errorf("applying related %s/%s: %w", src.GetNamespace(), src.GetName(), err)
+	}
+	return nil
+}
+
+// relatedCopy is the object to write on the target side.
+func relatedCopy(gvk schema.GroupVersionKind, src *unstructured.Unstructured, localUID, bindingUID string) *unstructured.Unstructured {
 	out := &unstructured.Unstructured{}
 	out.SetGroupVersionKind(gvk)
 	out.SetNamespace(src.GetNamespace())
@@ -137,8 +166,56 @@ func applyRelated(ctx context.Context, target client.Client, gvk schema.GroupVer
 			_ = unstructured.SetNestedField(out.Object, v, f)
 		}
 	}
-	if err := target.Patch(ctx, out, client.Apply, client.FieldOwner(relatedFieldOwner), client.ForceOwnership); err != nil {
+	return out
+}
+
+// blind says whether these copies are Secrets on a consumer that lets the
+// konnector read none of them.
+func (b *base) blind(rr *corev1alpha1.RelatedResource) bool {
+	return b.blindSecrets && rr.Direction == corev1alpha1.FromProvider && rr.Resource == "secrets"
+}
+
+// applyBlind writes a Secret without looking at what is there. It needs the
+// rights to create and patch, not to get. The consumer's admission rules have
+// to refuse the write if the name belongs to a foreign Secret, which is then
+// left alone.
+func applyBlind(ctx context.Context, target client.Client, gvk schema.GroupVersionKind, src *unstructured.Unstructured, localUID, bindingUID string) error {
+	out := relatedCopy(gvk, src, localUID, bindingUID)
+	l := out.GetLabels()
+	l[labelRelatedBinding], l[labelRelatedName] = bindingUID, src.GetName()
+	out.SetLabels(l)
+	err := target.Patch(ctx, out, client.Apply, client.FieldOwner(relatedFieldOwner), client.ForceOwnership)
+	if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+		ctrl.LoggerFrom(ctx).Error(err, "Secret not written", "namespace", src.GetNamespace(), "name", src.GetName())
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("applying related %s/%s: %w", src.GetNamespace(), src.GetName(), err)
+	}
+	return nil
+}
+
+// gcBlind deletes the Secrets that applyBlind wrote for this binding and that
+// are no longer in the matched set. It needs the right to deletecollection only.
+func gcBlind(ctx context.Context, target client.Client, namespace, bindingUID string, matched map[client.ObjectKey]bool) error {
+	if namespace == "" {
+		return fmt.Errorf("a ClusterBinding can't delete Secrets it may not read")
+	}
+	sel := labels.SelectorFromSet(labels.Set{corev1alpha1.LabelManaged: "true", labelRelatedBinding: bindingUID})
+	if len(matched) > 0 {
+		names := make([]string, 0, len(matched))
+		for key := range matched {
+			names = append(names, key.Name)
+		}
+		keep, err := labels.NewRequirement(labelRelatedName, selection.NotIn, names)
+		if err != nil {
+			return err
+		}
+		sel = sel.Add(*keep)
+	}
+	secret := &corev1.Secret{}
+	if err := target.DeleteAllOf(ctx, secret, client.InNamespace(namespace), client.MatchingLabelsSelector{Selector: sel}); err != nil {
+		return fmt.Errorf("gc related secrets: %w", err)
 	}
 	return nil
 }
@@ -185,6 +262,12 @@ func (b *base) cleanupRelated(ctx context.Context, obj corev1alpha1.BindingAcces
 			target = b.client
 		}
 		if target == nil {
+			continue
+		}
+		if b.blind(rr) {
+			if err := gcBlind(ctx, target, namespace, bindingUID, nil); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := b.gcRelated(ctx, target, gvk, namespace, bindingUID, nil); err != nil {

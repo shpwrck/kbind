@@ -48,11 +48,13 @@ import (
 
 // base holds the shared dependencies and logic for both binding kinds.
 type base struct {
-	client    client.Client
-	dyn       dynamic.Interface
-	scheme    *runtime.Scheme
-	resync    time.Duration
-	newClient func(ctx context.Context, conn *corev1alpha1.Connection) (client.Client, error)
+	client client.Client
+	dyn    dynamic.Interface
+	scheme *runtime.Scheme
+	resync time.Duration
+	// blindSecrets: the consumer lets the konnector write related Secrets, but read none.
+	blindSecrets bool
+	newClient    func(ctx context.Context, conn *corev1alpha1.Connection) (client.Client, error)
 }
 
 // resyncInterval is how often a Ready binding re-reconciles to refresh
@@ -225,6 +227,9 @@ type ClusterReconciler struct {
 	// Resync is how often a Ready binding re-reconciles to refresh conflictCount
 	// (0 = default 30s).
 	Resync time.Duration
+	// BlindSecrets writes and deletes related Secrets on the consumer without
+	// reading any.
+	BlindSecrets bool
 }
 
 // SetupWithManager registers the ClusterBinding reconciler. It also watches
@@ -234,6 +239,7 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.base.client = mgr.GetClient()
 	r.base.scheme = mgr.GetScheme()
 	r.base.resync = r.Resync
+	r.base.blindSecrets = r.BlindSecrets
 	dyn, err := dynamic.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		return err
@@ -298,6 +304,9 @@ type NamespacedReconciler struct {
 	// Resync is how often a Ready binding re-reconciles to refresh conflictCount
 	// (0 = default 30s).
 	Resync time.Duration
+	// BlindSecrets writes and deletes related Secrets on the consumer without
+	// reading any.
+	BlindSecrets bool
 }
 
 // SetupWithManager registers the Binding reconciler. It also watches Connection
@@ -306,6 +315,7 @@ func (r *NamespacedReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.base.client = mgr.GetClient()
 	r.base.scheme = mgr.GetScheme()
 	r.base.resync = r.Resync
+	r.base.blindSecrets = r.BlindSecrets
 	dyn, err := dynamic.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		return err

@@ -59,6 +59,9 @@ type Reconciler struct {
 	// DiscoveryResync is how often a Ready Connection re-discovers exported APIs
 	// (so a CRD labeled exported after connect is picked up). 0 = default 30s.
 	DiscoveryResync time.Duration
+	// KeepSecretAsIs leaves the kubeconfig Secret without a finalizer, for a
+	// Secret that somebody else manages and the konnector may only read.
+	KeepSecretAsIs bool
 	// LeaseNamespace is the provider namespace where the konnector maintains its
 	// heartbeat Lease. Empty = the kubeconfig context's namespace if set (a
 	// service-layer issuer pins it to the per-consumer tenancy boundary),
@@ -354,7 +357,7 @@ func (r *Reconciler) ensureFinalizers(ctx context.Context, conn *corev1alpha1.Co
 	ref := conn.Spec.KubeconfigSecretRef
 	var secret corev1.Secret
 	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, &secret); err == nil {
-		if controllerutil.AddFinalizer(&secret, corev1alpha1.FinalizerCleanup) {
+		if !r.KeepSecretAsIs && controllerutil.AddFinalizer(&secret, corev1alpha1.FinalizerCleanup) {
 			if err := r.Client.Update(ctx, &secret); err != nil {
 				return false, fmt.Errorf("adding finalizer to secret: %w", err)
 			}
@@ -409,7 +412,7 @@ func (r *Reconciler) reconcileDelete(ctx context.Context, conn *corev1alpha1.Con
 	ref := conn.Spec.KubeconfigSecretRef
 	if others, err := r.otherConnectionsUsingSecret(ctx, ref, conn.Name); err != nil {
 		return ctrl.Result{}, err
-	} else if others == 0 {
+	} else if others == 0 && !r.KeepSecretAsIs {
 		var secret corev1.Secret
 		if err := r.Client.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, &secret); err == nil {
 			if controllerutil.RemoveFinalizer(&secret, corev1alpha1.FinalizerCleanup) {

@@ -38,6 +38,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/fields"
 	apimachineryruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -49,6 +50,7 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -111,6 +113,9 @@ type Options struct {
 	// ConsumerRules are all the rights that the engine has on the consumer. Empty
 	// = it is an administrator there.
 	ConsumerRules []rbacv1.PolicyRule
+	// OneSecret runs the engine the way --kubeconfig-secret does: the provider's
+	// kubeconfig is the only consumer Secret that it reads.
+	OneSecret bool
 }
 
 // StartWith is Start with options.
@@ -169,7 +174,7 @@ func StartWith(t *testing.T, o Options) *Env {
 	if len(o.ConsumerRules) > 0 {
 		engineCfg = limitedUser(t, consumerEnv, consumerClient, o.ConsumerRules)
 	}
-	startEngine(t, engineCfg, scheme)
+	startEngine(t, engineCfg, scheme, o.OneSecret)
 
 	return &Env{
 		Scheme:         scheme,
@@ -202,10 +207,19 @@ func limitedUser(t *testing.T, env *envtest.Environment, c client.Client, rules 
 // manager, the mcr ConnectionProvider (each Connection -> engaged provider
 // cluster), the multicluster manager, and the reconcilers — including the
 // sync engine using the engaged cluster (Option B).
-func startEngine(t *testing.T, consumerCfg *rest.Config, scheme *apimachineryruntime.Scheme) {
+func startEngine(t *testing.T, consumerCfg *rest.Config, scheme *apimachineryruntime.Scheme, oneSecret bool) {
 	t.Helper()
+	var cacheOpts cache.Options
+	if oneSecret {
+		cacheOpts.ByObject = map[client.Object]cache.ByObject{
+			&corev1.Secret{}: {Namespaces: map[string]cache.Config{
+				KbindNamespace: {FieldSelector: fields.OneTermEqualSelector("metadata.name", "demo-provider-kubeconfig")},
+			}},
+		}
+	}
 	localMgr, err := ctrl.NewManager(consumerCfg, ctrl.Options{
 		Scheme:  scheme,
+		Cache:   cacheOpts,
 		Metrics: metricsserver.Options{BindAddress: "0"},
 		// Multiple test envs run in one process; skip the global controller-name
 		// uniqueness check.
@@ -223,9 +237,9 @@ func startEngine(t *testing.T, consumerCfg *rest.Config, scheme *apimachineryrun
 	require.NoError(t, err)
 
 	// Short resync intervals so re-discovery and conflictCount refresh fast in tests.
-	require.NoError(t, (&connection.Reconciler{DiscoveryResync: time.Second}).SetupWithManager(localMgr))
-	require.NoError(t, (&binding.ClusterReconciler{Resync: time.Second}).SetupWithManager(localMgr))
-	require.NoError(t, (&binding.NamespacedReconciler{Resync: time.Second}).SetupWithManager(localMgr))
+	require.NoError(t, (&connection.Reconciler{DiscoveryResync: time.Second, KeepSecretAsIs: oneSecret}).SetupWithManager(localMgr))
+	require.NoError(t, (&binding.ClusterReconciler{Resync: time.Second, BlindSecrets: oneSecret}).SetupWithManager(localMgr))
+	require.NoError(t, (&binding.NamespacedReconciler{Resync: time.Second, BlindSecrets: oneSecret}).SetupWithManager(localMgr))
 	require.NoError(t, syncengine.SetupWithManager(localMgr, connProvider))
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -24,13 +24,18 @@ import (
 	"errors"
 	"flag"
 	"os"
+	"strings"
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -57,6 +62,7 @@ type options struct {
 	probeAddr        string
 	leaderElect      bool
 	leaderElectionID string
+	kubeconfigSecret string
 	bindingResync    time.Duration
 }
 
@@ -68,6 +74,9 @@ func main() {
 		"enable leader election, ensuring only one active konnector replica (required for HA / multiple replicas)")
 	flag.StringVar(&o.leaderElectionID, "leader-election-id", "konnector.kbind.io",
 		"name of the Lease used for leader election")
+	flag.StringVar(&o.kubeconfigSecret, "kubeconfig-secret", "",
+		"NAMESPACE/NAME of the only Secret the konnector may read: the kubeconfig of its Connection. "+
+			"Related Secrets are then written without reading any, and the cluster's admission rules have to protect foreign ones (empty = reads all Secrets)")
 	flag.DurationVar(&o.bindingResync, "binding-resync", 30*time.Second,
 		"how often a Binding looks for new or changed related Secrets and ConfigMaps")
 	opts := zap.Options{Development: true}
@@ -93,8 +102,23 @@ func run(o options) error {
 	// Local (consumer) manager: owns the core CRDs and the consumer-side caches.
 	// Leader election gates all consumer-side controllers, so standby replicas
 	// engage no provider clusters and run no syncers until they win the lease.
+	//
+	// A consumer may refuse to show the konnector its Secrets. Only the one with
+	// the kubeconfig is needed, so the watch can be limited to it.
+	var cacheOpts cache.Options
+	blind := o.kubeconfigSecret != ""
+	if blind {
+		namespace, name, ok := strings.Cut(o.kubeconfigSecret, "/")
+		if !ok {
+			return errors.New("--kubeconfig-secret has to be NAMESPACE/NAME")
+		}
+		cacheOpts.ByObject = map[client.Object]cache.ByObject{
+			&corev1.Secret{}: {Namespaces: map[string]cache.Config{namespace: {FieldSelector: fields.OneTermEqualSelector("metadata.name", name)}}},
+		}
+	}
 	localMgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                        scheme,
+		Cache:                         cacheOpts,
 		Metrics:                       metricsserver.Options{BindAddress: o.metricsAddr},
 		HealthProbeBindAddress:        o.probeAddr,
 		LeaderElection:                o.leaderElect,
@@ -127,13 +151,13 @@ func run(o options) error {
 	}
 
 	// Consumer-side reconcilers (run on the local manager).
-	if err := (&connection.Reconciler{}).SetupWithManager(localMgr); err != nil {
+	if err := (&connection.Reconciler{KeepSecretAsIs: blind}).SetupWithManager(localMgr); err != nil {
 		return err
 	}
-	if err := (&binding.ClusterReconciler{Resync: o.bindingResync}).SetupWithManager(localMgr); err != nil {
+	if err := (&binding.ClusterReconciler{Resync: o.bindingResync, BlindSecrets: blind}).SetupWithManager(localMgr); err != nil {
 		return err
 	}
-	if err := (&binding.NamespacedReconciler{Resync: o.bindingResync}).SetupWithManager(localMgr); err != nil {
+	if err := (&binding.NamespacedReconciler{Resync: o.bindingResync, BlindSecrets: blind}).SetupWithManager(localMgr); err != nil {
 		return err
 	}
 	if err := syncengine.SetupWithManager(localMgr, connProvider); err != nil {
