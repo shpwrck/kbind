@@ -251,6 +251,11 @@ func (r *CRDController) reconcile(ctx context.Context, name string, crd *apiexte
 	ctrlr, err := controller.NewTypedUnmanaged(fmt.Sprintf("sync-%s", gvr.GroupResource().String()), controller.TypedOptions[reconcile.Request]{
 		Reconciler:     rec,
 		LogConstructor: func(*reconcile.Request) logr.Logger { return syncLog },
+		// The provider may get this CRD much later than the consumer, for example
+		// while it is still being set up. The default gives up after two minutes,
+		// and nothing would start this controller again. So it waits until
+		// stopSyncer ends it.
+		CacheSyncTimeout: 365 * 24 * time.Hour,
 		// A CRD can be removed and re-added (same GVR), recreating this
 		// controller with the same name — skip the global uniqueness check.
 		SkipNameValidation: ptr.To(true),
