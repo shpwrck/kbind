@@ -60,6 +60,8 @@ func relatedGVK(resource string) (schema.GroupVersionKind, bool) {
 func (b *base) reconcileRelated(ctx context.Context, obj corev1alpha1.BindingAccessor, namespace string, providerClient client.Client, localUID string) error {
 	spec := obj.BindingSpecP()
 	bindingUID := string(obj.GetUID())
+	brings := false
+	var brought []*unstructured.Unstructured // sources of what goes to the consumer
 	for i := range spec.RelatedResources {
 		rr := &spec.RelatedResources[i]
 		gvk, ok := relatedGVK(rr.Resource)
@@ -69,6 +71,7 @@ func (b *base) reconcileRelated(ctx context.Context, obj corev1alpha1.BindingAcc
 		source, target := b.client, providerClient // FromConsumer
 		if rr.Direction == corev1alpha1.FromProvider {
 			source, target = providerClient, b.client
+			brings = true
 		}
 
 		sel := labels.Everything()
@@ -99,6 +102,9 @@ func (b *base) reconcileRelated(ctx context.Context, obj corev1alpha1.BindingAcc
 			}
 			key := client.ObjectKey{Namespace: src.GetNamespace(), Name: src.GetName()}
 			matched[key] = true
+			if rr.Direction == corev1alpha1.FromProvider {
+				brought = append(brought, src)
+			}
 			if b.blind(rr) {
 				if err := applyBlind(ctx, target, gvk, src, localUID, bindingUID); err != nil {
 					return err
@@ -119,7 +125,10 @@ func (b *base) reconcileRelated(ctx context.Context, obj corev1alpha1.BindingAcc
 			return err
 		}
 	}
-	return nil
+	if !brings {
+		return nil
+	}
+	return b.sendSignal(ctx, namespace, bindingUID, signalValue(brought))
 }
 
 // applyRelated copies a related object to the target side (identity-preserving)
@@ -251,6 +260,7 @@ func (b *base) gcRelated(ctx context.Context, target client.Client, gvk schema.G
 func (b *base) cleanupRelated(ctx context.Context, obj corev1alpha1.BindingAccessor, namespace string, providerClient client.Client) error {
 	spec := obj.BindingSpecP()
 	bindingUID := string(obj.GetUID())
+	brings := false
 	for i := range spec.RelatedResources {
 		rr := &spec.RelatedResources[i]
 		gvk, ok := relatedGVK(rr.Resource)
@@ -260,6 +270,7 @@ func (b *base) cleanupRelated(ctx context.Context, obj corev1alpha1.BindingAcces
 		target := providerClient // FromConsumer copies live on the provider
 		if rr.Direction == corev1alpha1.FromProvider {
 			target = b.client
+			brings = true
 		}
 		if target == nil {
 			continue
@@ -274,7 +285,10 @@ func (b *base) cleanupRelated(ctx context.Context, obj corev1alpha1.BindingAcces
 			return err
 		}
 	}
-	return nil
+	if !brings {
+		return nil
+	}
+	return b.sendSignal(ctx, namespace, bindingUID, "")
 }
 
 func nameSet(sel *corev1alpha1.RelatedResourceSelector) map[string]bool {

@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -64,6 +65,7 @@ type options struct {
 	leaderElectionID string
 	kubeconfigSecret string
 	bindingResync    time.Duration
+	signal           string
 }
 
 func main() {
@@ -79,6 +81,9 @@ func main() {
 			"Related Secrets are then written without reading any, and the cluster's admission rules have to protect foreign ones (empty = reads all Secrets)")
 	flag.DurationVar(&o.bindingResync, "binding-resync", 30*time.Second,
 		"how often a Binding looks for new or changed related Secrets and ConfigMaps")
+	flag.StringVar(&o.signal, "signal", "",
+		"RESOURCE.VERSION.GROUP or RESOURCE.VERSION.GROUP:SELECTOR of objects whose controller reads related Secrets or ConfigMaps without watching them. "+
+			"The konnector changes an annotation on them, in the Binding's namespace, when some arrive, change or go (empty = none)")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -114,6 +119,12 @@ func run(o options) error {
 		}
 		cacheOpts.ByObject = map[client.Object]cache.ByObject{
 			&corev1.Secret{}: {Namespaces: map[string]cache.Config{namespace: {FieldSelector: fields.OneTermEqualSelector("metadata.name", name)}}},
+		}
+	}
+	var signal *binding.Signal
+	if o.signal != "" {
+		if signal, err = binding.ParseSignal(o.signal); err != nil {
+			return fmt.Errorf("--signal: %w", err)
 		}
 	}
 	localMgr, err := ctrl.NewManager(cfg, ctrl.Options{
@@ -154,10 +165,10 @@ func run(o options) error {
 	if err := (&connection.Reconciler{KeepSecretAsIs: blind}).SetupWithManager(localMgr); err != nil {
 		return err
 	}
-	if err := (&binding.ClusterReconciler{Resync: o.bindingResync, BlindSecrets: blind}).SetupWithManager(localMgr); err != nil {
+	if err := (&binding.ClusterReconciler{Resync: o.bindingResync, BlindSecrets: blind, Signal: signal}).SetupWithManager(localMgr); err != nil {
 		return err
 	}
-	if err := (&binding.NamespacedReconciler{Resync: o.bindingResync, BlindSecrets: blind}).SetupWithManager(localMgr); err != nil {
+	if err := (&binding.NamespacedReconciler{Resync: o.bindingResync, BlindSecrets: blind, Signal: signal}).SetupWithManager(localMgr); err != nil {
 		return err
 	}
 	if err := syncengine.SetupWithManager(localMgr, connProvider); err != nil {
