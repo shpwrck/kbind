@@ -116,6 +116,8 @@ type Options struct {
 	// OneSecret runs the engine the way --kubeconfig-secret does: the provider's
 	// kubeconfig is the only consumer Secret that it reads.
 	OneSecret bool
+	// Signal is what --signal says.
+	Signal string
 }
 
 // StartWith is Start with options.
@@ -174,7 +176,7 @@ func StartWith(t *testing.T, o Options) *Env {
 	if len(o.ConsumerRules) > 0 {
 		engineCfg = limitedUser(t, consumerEnv, consumerClient, o.ConsumerRules)
 	}
-	startEngine(t, engineCfg, scheme, o.OneSecret)
+	startEngine(t, engineCfg, scheme, o)
 
 	return &Env{
 		Scheme:         scheme,
@@ -207,10 +209,16 @@ func limitedUser(t *testing.T, env *envtest.Environment, c client.Client, rules 
 // manager, the mcr ConnectionProvider (each Connection -> engaged provider
 // cluster), the multicluster manager, and the reconcilers — including the
 // sync engine using the engaged cluster (Option B).
-func startEngine(t *testing.T, consumerCfg *rest.Config, scheme *apimachineryruntime.Scheme, oneSecret bool) {
+func startEngine(t *testing.T, consumerCfg *rest.Config, scheme *apimachineryruntime.Scheme, o Options) {
 	t.Helper()
+	var signal *binding.Signal
+	if o.Signal != "" {
+		var err error
+		signal, err = binding.ParseSignal(o.Signal)
+		require.NoError(t, err)
+	}
 	var cacheOpts cache.Options
-	if oneSecret {
+	if o.OneSecret {
 		cacheOpts.ByObject = map[client.Object]cache.ByObject{
 			&corev1.Secret{}: {Namespaces: map[string]cache.Config{
 				KbindNamespace: {FieldSelector: fields.OneTermEqualSelector("metadata.name", "demo-provider-kubeconfig")},
@@ -237,9 +245,9 @@ func startEngine(t *testing.T, consumerCfg *rest.Config, scheme *apimachineryrun
 	require.NoError(t, err)
 
 	// Short resync intervals so re-discovery and conflictCount refresh fast in tests.
-	require.NoError(t, (&connection.Reconciler{DiscoveryResync: time.Second, KeepSecretAsIs: oneSecret}).SetupWithManager(localMgr))
-	require.NoError(t, (&binding.ClusterReconciler{Resync: time.Second, BlindSecrets: oneSecret}).SetupWithManager(localMgr))
-	require.NoError(t, (&binding.NamespacedReconciler{Resync: time.Second, BlindSecrets: oneSecret}).SetupWithManager(localMgr))
+	require.NoError(t, (&connection.Reconciler{DiscoveryResync: time.Second, KeepSecretAsIs: o.OneSecret}).SetupWithManager(localMgr))
+	require.NoError(t, (&binding.ClusterReconciler{Resync: time.Second, BlindSecrets: o.OneSecret, Signal: signal}).SetupWithManager(localMgr))
+	require.NoError(t, (&binding.NamespacedReconciler{Resync: time.Second, BlindSecrets: o.OneSecret, Signal: signal}).SetupWithManager(localMgr))
 	require.NoError(t, syncengine.SetupWithManager(localMgr, connProvider))
 
 	ctx, cancel := context.WithCancel(context.Background())

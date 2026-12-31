@@ -54,7 +54,9 @@ type base struct {
 	resync time.Duration
 	// blindSecrets: the consumer lets the konnector write related Secrets, but read none.
 	blindSecrets bool
-	newClient    func(ctx context.Context, conn *corev1alpha1.Connection) (client.Client, error)
+	// signal: consumer objects to change when related objects arrive, change or go. nil = none.
+	signal    *Signal
+	newClient func(ctx context.Context, conn *corev1alpha1.Connection) (client.Client, error)
 }
 
 // resyncInterval is how often a Ready binding re-reconciles to refresh
@@ -230,6 +232,9 @@ type ClusterReconciler struct {
 	// BlindSecrets writes and deletes related Secrets on the consumer without
 	// reading any.
 	BlindSecrets bool
+	// Signal makes the controller of other consumer objects look when related
+	// objects arrive, change or go. nil = none.
+	Signal *Signal
 }
 
 // SetupWithManager registers the ClusterBinding reconciler. It also watches
@@ -240,6 +245,7 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.base.scheme = mgr.GetScheme()
 	r.base.resync = r.Resync
 	r.base.blindSecrets = r.BlindSecrets
+	r.base.signal = r.Signal
 	dyn, err := dynamic.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		return err
@@ -307,6 +313,9 @@ type NamespacedReconciler struct {
 	// BlindSecrets writes and deletes related Secrets on the consumer without
 	// reading any.
 	BlindSecrets bool
+	// Signal makes the controller of other consumer objects look when related
+	// objects arrive, change or go. nil = none.
+	Signal *Signal
 }
 
 // SetupWithManager registers the Binding reconciler. It also watches Connection
@@ -316,6 +325,7 @@ func (r *NamespacedReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.base.scheme = mgr.GetScheme()
 	r.base.resync = r.Resync
 	r.base.blindSecrets = r.BlindSecrets
+	r.base.signal = r.Signal
 	dyn, err := dynamic.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		return err
